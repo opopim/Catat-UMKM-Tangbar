@@ -1,0 +1,154 @@
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from typing import Optional
+from uuid import UUID
+from datetime import date
+import os
+from supabase import create_client, Client
+
+app = FastAPI(
+    title="SIAP UMKM - Fully Integrated Tax & Accounting Engine",
+    version="1.2.0"
+)
+
+# --------------------------------------------------------------------
+# 1. KONEKSI RIIL KE SUPABASE
+# --------------------------------------------------------------------
+# Mengambil URL dan KEY dari Environment Variables di server Render
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_KEY = os.getenv("SUPABASE_ANON_KEY")
+
+if not SUPABASE_URL or not SUPABASE_KEY:
+    raise RuntimeError("Environment Variables SUPABASE_URL atau SUPABASE_ANON_KEY belum dikonfigurasi!")
+
+supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+
+# --------------------------------------------------------------------
+# 2. MODEL DATA INPUT
+# --------------------------------------------------------------------
+class TransaksiRequest(BaseModel):
+    wp_id: UUID
+    tanggal: date
+    total_nominal: float
+    keterangan: str
+    jenis_transaksi: str      # 'PENJUALAN', 'KULAKAN_STOK', 'BIAYA_OPERASIONAL'
+    jenis_produk: str         # 'BARANG' or 'JASA'
+    produk_id: Optional[UUID] = None
+    kuantitas: Optional[int] = 0
+
+# --------------------------------------------------------------------
+# 3. ENDPOINT INTEGRASI TRANSAKSI, JURNAL, & STOK
+# --------------------------------------------------------------------
+@app.post("/api/v1/transaksi", status_code=201)
+async def proses_transaksi_ke_supabase(request: TransaksiRequest):
+    if request.total_nominal <= 0:
+        raise HTTPException(status_code=400, detail="Nominal harus lebih besar dari Rp0")
+    
+    # LANGKAH 1: Masukkan data ke tabel induk transaksi di Supabase
+    try:
+        transaksi_insert = supabase.table("transaksi_induk").insert({
+            "wp_id": str(request.wp_id),
+            "tanggal": str(request.tanggal),
+            "total_nominal": request.total_nominal,
+            "keterangan": request.keterangan
+        }).execute()
+        
+        # Ambil ID transaksi yang baru saja terbentuk
+        transaksi_id = transaksi_insert.data[0]["transaksi_id"]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Gagal menyimpan transaksi_induk: {str(e)}")
+
+    baris_jurnal = []
+
+    # LOGIKA AKUNTANSI & PEMASUKAN DATA JURNAL BERPASANGAN
+    if request.jenis_transaksi == "KULAKAN_STOK":
+        baris_jurnal.append({"transaksi_id": transaksi_id, "kode_akun": "1103", "jenis_mutasi": "D", "nominal": request.total_nominal})
+        baris_jurnal.append({"transaksi_id": transaksi_id, "kode_akun": "1101", "jenis_mutasi": "K", "nominal": request.total_nominal})
+        
+        # Update Stok Tambah di Supabase (Average Method)
+        if request.produk_id and request.kuantitas > 0:
+            # Mengambil data stok lama untuk kalkulasi average
+            prod_data = supabase.table("produk_stok").select("*").eq("produk_id", str(request.produk_id)).single().execute()
+            stok_lama = prod_data.data["stok_tersedia"]
+            modal_lama = float(prod_data.data["harga_modal_rata_rata"])
+            
+            stok_baru = stok_lama + request.kuantitas
+            modal_baru = ((stok_lama * modal_lama) + request.total_nominal) / stok_baru
+            
+            supabase.table("produk_stok").update({
+                "stok_tersedia": stok_baru,
+                "harga_modal_rata_rata": modal_baru
+            }).eq("produk_id", str(request.produk_id)).execute()
+
+    elif request.jenis_transaksi == "PENJUALAN":
+        baris_jurnal.append({"transaksi_id": transaksi_id, "kode_akun": "1101", "jenis_mutasi": "D", "nominal": request.total_nominal})
+        baris_jurnal.append({"transaksi_id": transaksi_id, "kode_akun": "4100", "jenis_mutasi": "K", "nominal": request.total_nominal})
+        
+        # Logika Pengurangan Stok & Hitung Jurnal HPP Otomatis
+        if request.jenis_produk == "BARANG" and request.produk_id and request.kuantitas > 0:
+            prod_data = supabase.table("produk_stok").select("*").eq("produk_id", str(request.produk_id)).single().execute()
+            stok_sekarang = prod_data.data["stok_tersedia"]
+            modal_rata = float(prod_data.data["harga_modal_rata_rata"])
+            
+            if stok_sekarang < request.kuantitas:
+                raise HTTPException(status_code=400, detail="Stok produk di database tidak mencukupi!")
+            
+            total_hpp = modal_rata * request.kuantitas
+            
+            # Tambahkan baris Jurnal HPP (Debit HPP, Kredit Persediaan)
+            baris_jurnal.append({"transaksi_id": transaksi_id, "kode_akun": "5100", "jenis_mutasi": "D", "nominal": total_hpp})
+            baris_jurnal.append({"transaksi_id": transaksi_id, "kode_akun": "1103", "jenis_mutasi": "K", "nominal": total_hpp})
+            
+            # Potong stok di Supabase
+            supabase.table("produk_stok").update({
+                "stok_tersedia": stok_sekarang - request.kuantitas
+            }).eq("produk_id", str(request.produk_id)).execute()
+
+    elif request.jenis_transaksi == "BIAYA_OPERASIONAL":
+        baris_jurnal.append({"transaksi_id": transaksi_id, "kode_akun": "5202", "jenis_mutasi": "D", "nominal": request.total_nominal})
+        baris_jurnal.append({"transaksi_id": transaksi_id, "kode_akun": "1101", "jenis_mutasi": "K", "nominal": request.total_nominal})
+
+    # LANGKAH 2: Masukkan seluruh baris entitas jurnal sekaligus ke Supabase
+    try:
+        supabase.table("jurnal_pembukuan").insert(baris_jurnal).execute()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Gagal melakukan penjurnalan otomatis: {str(e)}")
+
+    return {"status": "Success", "message": "Transaksi & Jurnal Pembukuan Berpasangan Berhasil Disimpan ke Supabase!"}
+
+# --------------------------------------------------------------------
+# 4. ENDPOINT HITUNG PAJAK RIIL DARI VIEW SUPABASE
+# --------------------------------------------------------------------
+@app.get("/api/v1/hitung-pajak/{wp_id}")
+async def hitung_pajak_riil(wp_id: UUID, omzet_bulan_ini: float):
+    # Ambil jenis WP dari Supabase
+    wp_profile = supabase.table("wajib_pajak").select("jenis_wp").eq("wp_id", str(wp_id)).single().execute()
+    jenis_wp = wp_profile.data["jenis_wp"]
+    
+    # Ambil total omzet tahun berjalan langsung dari PINTAR VIEW di Supabase
+    view_data = supabase.table("view_omzet_kumulatif").select("total_omzet_tahun_ini").eq("wp_id", str(wp_id)).execute()
+    omzet_lama_kumulatif = float(view_data.data[0]["total_omzet_tahun_ini"]) if view_data.data else 0.0
+    
+    total_omzet_baru = omzet_lama_kumulatif + omzet_bulan_ini
+    dpp = 0.0
+    
+    if jenis_wp == "OP":
+        if total_omzet_baru <= 500000000.00:
+            dpp = 0.0
+        elif omzet_lama_kumulatif < 500000000.00 and total_omzet_baru > 500000000.00:
+            dpp = total_omzet_baru - 500000000.00
+        else:
+            dpp = omzet_bulan_ini
+    else:
+        dpp = omzet_bulan_ini
+        
+    pph_final = 0.005 * dpp
+    status_tahun_depan = "PASAL_31E" if total_omzet_baru > 4800000000.00 else "PPH_FINAL_05"
+    
+    return {
+        "wp_id": wp_id,
+        "omzet_kumulatif_ytd": total_omzet_baru,
+        "dpp_bulan_ini": dpp,
+        "pph_final_terutang": pph_final,
+        "status_tahun_depan": status_tahun_depan
+    }
